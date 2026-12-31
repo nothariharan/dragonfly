@@ -24,6 +24,12 @@ typedef struct ssl_ctx_st SSL_CTX;
 
 namespace facade {
 
+#ifdef __linux__
+
+// Linux UAPI value for TCP_RTO_MIN_US, missing from older libc headers.
+inline constexpr int kTcpRtoMinUs = 45;
+#endif
+
 class ServiceInterface;
 class Connection;
 

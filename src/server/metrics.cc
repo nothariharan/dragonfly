@@ -871,9 +871,10 @@ void Metrics::Merge(const Metrics& src) {
   static_assert(
       sizeof(Metrics) == sizeof(SliceEvents) + sizeof(std::vector<DbStats>) +
                              sizeof(EngineShard::Stats) + sizeof(facade::FacadeStats) +
-                             sizeof(TieredStats) + sizeof(SearchStats) +
-                             sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
-                             sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
+                             sizeof(fb2::ProactorBase::Stats) + sizeof(TieredStats) +
+                             sizeof(SearchStats) + sizeof(ServerState::Stats) + sizeof(PeakStats) +
+                             sizeof(QList::Stats) + sizeof(ReplicationMemoryStats) +
+                             sizeof(InterpreterManager::Stats) +
                              sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
                              sizeof(absl::flat_hash_map<std::string, uint64_t>) +
                              sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
@@ -896,6 +897,7 @@ void Metrics::Merge(const Metrics& src) {
   // Aggregate sub-structs.
   shard_stats += src.shard_stats;
   facade_stats += src.facade_stats;
+  proactor_stats += src.proactor_stats;
   tiered_stats += src.tiered_stats;
   search_stats += src.search_stats;
   coordinator_stats.Add(src.coordinator_stats);
@@ -950,9 +952,10 @@ void Metrics::InitFromThread(Namespace* ns, const CommandRegistry* registry,
   static_assert(
       sizeof(Metrics) == sizeof(SliceEvents) + sizeof(std::vector<DbStats>) +
                              sizeof(EngineShard::Stats) + sizeof(facade::FacadeStats) +
-                             sizeof(TieredStats) + sizeof(SearchStats) +
-                             sizeof(ServerState::Stats) + sizeof(PeakStats) + sizeof(QList::Stats) +
-                             sizeof(ReplicationMemoryStats) + sizeof(InterpreterManager::Stats) +
+                             sizeof(fb2::ProactorBase::Stats) + sizeof(TieredStats) +
+                             sizeof(SearchStats) + sizeof(ServerState::Stats) + sizeof(PeakStats) +
+                             sizeof(QList::Stats) + sizeof(ReplicationMemoryStats) +
+                             sizeof(InterpreterManager::Stats) +
                              sizeof(std::vector<std::pair<uint64_t, uint64_t>>) +
                              sizeof(absl::flat_hash_map<std::string, uint64_t>) +
                              sizeof(std::optional<Metrics::ReplicaInfo>) + sizeof(LoadingStats) +
@@ -976,6 +979,7 @@ void Metrics::InitFromThread(Namespace* ns, const CommandRegistry* registry,
 
   qps = uint64_t(ss->MovingSum6());
   facade_stats = *tl_facade_stats;
+  proactor_stats = fb2::ProactorBase::me()->stats();
   io_threads = 1;
   max_connected_clients_per_thread =
       facade_stats.conn_stats.num_conns_main + facade_stats.conn_stats.num_conns_other;

@@ -23,6 +23,7 @@
 #include "server/replica_types.h"
 #include "server/server_state.h"
 #include "server/stats.h"
+#include "util/fibers/proactor_base.h"
 #include "util/http/http_server_utils.h"
 
 struct hdr_histogram;
@@ -73,6 +74,7 @@ struct Metrics {
   EngineShard::Stats shard_stats;  // per-shard stats
 
   facade::FacadeStats facade_stats;  // client stats and buffer sizes
+  util::fb2::ProactorBase::Stats proactor_stats;
   TieredStats tiered_stats;
 
   SearchStats search_stats;

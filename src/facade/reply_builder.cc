@@ -7,18 +7,29 @@
 #include <absl/container/fixed_array.h>
 #include <absl/strings/numbers.h>
 #include <absl/strings/str_cat.h>
+#include <absl/time/clock.h>
 
+#include <atomic>
 #include <limits>
+#include <memory>
 
 #include "absl/strings/escaping.h"
 #include "absl/types/span.h"
 #include "base/cycle_clock.h"
+#include "base/flags.h"
 #include "base/logging.h"
 #include "common/borrowed_string.h"
 #include "common/dtoa.h"
 #include "facade/error.h"
 #include "util/fiber_socket_base.h"
 #include "util/fibers/proactor_base.h"
+
+#ifdef __linux__
+#include "util/fibers/uring_socket.h"
+#endif
+
+ABSL_FLAG(bool, experimental_reply_zero_copy, false,
+          "Use io_uring zero-copy sends for large borrowed replies on Linux 6.2 or later.");
 
 #ifdef __APPLE__
 #ifndef UIO_MAXIOV
@@ -33,6 +44,7 @@ namespace facade {
 
 namespace {
 
+constexpr size_t kMaxBatchedBorrowedBytes = 64 * 1024 * 1024;
 constexpr char kCRLF[] = "\r\n";
 constexpr char kSimplePref[] = "+";
 constexpr char kLengthPrefix[] = "$";
@@ -65,9 +77,76 @@ char* write_piece(string_view str, char* dest) {
   return str.empty() ? dest : (char*)memcpy(dest, str.data(), str.size()) + str.size();
 }
 
+#ifdef __linux__
+constexpr size_t kZeroCopyMinBytes = 64 * 1024;
+#endif
+
+// Bytes retained by live zero-copy leases. A lease may be released on any thread, see
+// UringSocket::WriteSomeZeroCopy().
+atomic<size_t> zero_copy_bytes{0};
+
+// Set when shutdown stops waiting for the kernel: the leases that remain are released when the
+// proactors stop, possibly before the kernel has read their pages, so their storage is kept.
+atomic<bool> keep_released_zero_copy{false};
+
+// The storage of a reply whose lease was released while the kernel may still read its pages.
+struct KeptReply {
+  optional<base::IoBuf> buffer;
+  vector<cmn::BorrowedString> pins;
+  KeptReply* next;
+};
+
+// The kept replies live for the rest of the process, reachable from here.
+atomic<KeptReply*> kept_replies{nullptr};
+
+// Keeps a zero-copy reply alive while the kernel reads its pages, which lasts until the peer
+// acknowledges them. Every send the kernel has not released holds a reference, so Send() moves
+// the reply buffer and pins here instead of waiting for the peer.
+struct ZeroCopyLease {
+  explicit ZeroCopyLease(size_t reply_bytes) : bytes(reply_bytes) {
+    zero_copy_bytes.fetch_add(bytes, memory_order_relaxed);
+  }
+
+  ~ZeroCopyLease() {
+    if (keep_released_zero_copy.load(memory_order_acquire)) [[unlikely]] {
+      auto* kept = new KeptReply{std::move(buffer), std::move(pins),
+                                 kept_replies.load(memory_order_relaxed)};
+      while (!kept_replies.compare_exchange_weak(kept->next, kept, memory_order_release,
+                                                 memory_order_relaxed)) {
+      }
+    }
+    pins.clear();
+    buffer.reset();
+    zero_copy_bytes.fetch_sub(bytes, memory_order_release);
+  }
+
+  const size_t bytes;
+  optional<base::IoBuf> buffer;
+  vector<cmn::BorrowedString> pins;
+};
+
 }  // namespace
 
 thread_local SinkReplyBuilder::PendingList SinkReplyBuilder::pending_list;
+
+size_t SinkReplyBuilder::ZeroCopyBytes() {
+  return zero_copy_bytes.load(memory_order_relaxed);
+}
+
+bool SinkReplyBuilder::DrainZeroCopySends(absl::Duration timeout) {
+  DCHECK(util::fb2::ProactorBase::me() == nullptr) << "blocks the calling thread";
+  const absl::Time deadline = absl::Now() + timeout;
+  while (size_t pending = zero_copy_bytes.load(memory_order_acquire)) {
+    if (absl::Now() >= deadline) {
+      LOG(WARNING) << pending << " zero-copy bytes are still pending at shutdown, keeping their "
+                   << "replies until the process exits";
+      keep_released_zero_copy.store(true, memory_order_release);
+      return false;
+    }
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+  return true;
+}
 
 SinkReplyBuilder::ReplyAggregator::~ReplyAggregator() {
   rb->batched_ = prev;
@@ -142,7 +221,7 @@ void SinkReplyBuilder::WriteDecodedAscii(const cmn::BorrowedString& bs) {
 
   while (src_offset < src_total) {
     // Ensure buffer_ has some room.
-    if (buffer_.AppendLen() < 64)
+    if (buffer_.AppendLen() < 64 || vecs_.size() >= IOV_MAX - 2)
       Flush();
     if (ec_)
       break;
@@ -162,10 +241,37 @@ void SinkReplyBuilder::WriteDecodedAscii(const cmn::BorrowedString& bs) {
 }
 
 void SinkReplyBuilder::WriteRef(std::string_view str) {
+  if (str.empty())
+    return;
   if (vecs_.size() >= IOV_MAX - 2)
     Flush();
   vecs_.push_back(iovec{const_cast<char*>(str.data()), str.size()});
   total_size_ += str.size();
+}
+
+void SinkReplyBuilder::FlushIfBorrowWouldExceedLimit(const cmn::BorrowedString& str) {
+  if (str.IsEncoded() || borrowed_strings_.empty())
+    return;
+
+  DCHECK_LT(borrowed_bytes_, kMaxBatchedBorrowedBytes);
+  const size_t available = kMaxBatchedBorrowedBytes - borrowed_bytes_;
+  if (str.view().size() > available)
+    Flush();
+}
+
+void SinkReplyBuilder::WriteBorrowedLine(const cmn::BorrowedString& str) {
+  if (str.IsEncoded()) {
+    WriteDecodedAscii(str);
+  } else if (!str.view().empty()) {
+    WriteRef(str.view());
+    borrowed_strings_.push_back(str.Clone());
+    borrowed_bytes_ += str.view().size();
+  }
+  WritePieces(kCRLF);
+
+  // Nested replies do not run FinishScope. Flush full batches and oversized single values here.
+  if (borrowed_bytes_ >= kMaxBatchedBorrowedBytes)
+    Flush();
 }
 
 void SinkReplyBuilder::Flush(size_t additional_bytes) {
@@ -184,6 +290,8 @@ void SinkReplyBuilder::Flush(size_t additional_bytes) {
   buffer_.Clear();
   vecs_.clear();
   guaranteed_pieces_ = 0;
+  borrowed_strings_.clear();
+  borrowed_bytes_ = 0;
 
   target_capacity = std::min(target_capacity, kMaxBufferSize);
   if (target_capacity != buffer_.Capacity())
@@ -212,9 +320,27 @@ void SinkReplyBuilder::Send() {
   iovec* const end = v + vecs_.size();
   size_t remaining = total_size_;
 
+  shared_ptr<ZeroCopyLease> lease;
+#ifdef __linux__
+
+  // Only external references with pins may outlive the reply scope. TLS wraps the socket
+  // and must encrypt the bytes through its regular WriteSome path.
+  util::fb2::UringSocket* uring = nullptr;
+  if (borrowed_bytes_ >= kZeroCopyMinBytes && remaining == buffer_.InputLen() + borrowed_bytes_ &&
+      absl::GetFlag(FLAGS_experimental_reply_zero_copy)) {
+    uring = dynamic_cast<util::fb2::UringSocket*>(socket_);
+    if (uring)
+      lease = make_shared<ZeroCopyLease>(borrowed_bytes_ + buffer_.Capacity());
+  }
+#endif
+
   pending_list.push_back(pin);
   while (true) {
-    io::Result<size_t> res = socket_->WriteSome(v, end - v);
+    io::Result<size_t> res =
+#ifdef __linux__
+        uring ? uring->WriteSomeZeroCopy(v, end - v, lease) :
+#endif
+              socket_->WriteSome(v, end - v);
     if (!res) {
       if (res.error() == errc::interrupted)
         continue;
@@ -257,6 +383,14 @@ void SinkReplyBuilder::Send() {
     }
   }
 
+  // A send the kernel has not released still holds the lease: hand it the reply.
+  if (lease.use_count() > 1) {
+    lease->buffer.emplace(std::move(buffer_));
+    buffer_ = base::IoBuf(lease->buffer->Capacity());
+    lease->pins = std::move(borrowed_strings_);
+    borrowed_strings_.clear();
+  }
+
   pending_list.erase(PendingList::s_iterator_to(pin));
 
   send_time_cycles_ = 0;
@@ -271,6 +405,12 @@ void SinkReplyBuilder::FinishScope() {
   replies_recorded_++;
 
   size_t ref_bytes = total_size_ - buffer_.InputLen();
+  if (batched_ && borrowed_bytes_ != 0) {
+    // A mixed batch may also contain caller-owned views that expire at scope exit.
+    if (ref_bytes != borrowed_bytes_)
+      Flush();
+    return;
+  }
   if (!batched_ || ref_bytes * 2 >= kMaxBufferSize /* copying isn't worth it */)
     return Flush();
 
@@ -296,10 +436,31 @@ void SinkReplyBuilder::FinishScope() {
 MCReplyBuilder::MCReplyBuilder(util::FiberSocketBase* socket) : SinkReplyBuilder(socket) {
 }
 
-void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, std::string_view key,
-                               std::string_view value, uint64_t mc_token, uint32_t mc_flag,
-                               uint32_t ttl_sec) {
+void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, string_view key, string_view value,
+                               uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec) {
+  SendValueImpl(cmd_flags, key, value, mc_token, mc_flag, ttl_sec);
+}
+
+void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, string_view key,
+                               const cmn::BorrowedString& value, uint64_t mc_token,
+                               uint32_t mc_flag, uint32_t ttl_sec) {
+  if (!cmd_flags.meta || cmd_flags.return_value)
+    FlushIfBorrowWouldExceedLimit(value);
+  SendValueImpl(cmd_flags, key, value, mc_token, mc_flag, ttl_sec);
+}
+
+template <typename T>
+void MCReplyBuilder::SendValueImpl(MemcacheCmdFlags cmd_flags, string_view key, const T& value,
+                                   uint64_t mc_token, uint32_t mc_flag, uint32_t ttl_sec) {
   ReplyScope scope(this);
+  const size_t size = [&] {
+    if constexpr (is_same_v<T, cmn::BorrowedString>) {
+      tl_facade_stats->reply_stats.borrowed_string_sent_cnt++;
+      return cmn::BorrowedStringOps::Get()->DecodedSize(value);
+    } else {
+      return value.size();
+    }
+  }();
   if (cmd_flags.meta) {
     string flags;
     if (cmd_flags.return_flags)
@@ -309,31 +470,26 @@ void MCReplyBuilder::SendValue(MemcacheCmdFlags cmd_flags, std::string_view key,
     if (cmd_flags.return_ttl)
       absl::StrAppend(&flags, " t", ttl_sec);
 
-    if (cmd_flags.return_value) {
-      WritePieces("VA ", value.size(), flags, kCRLF);
-      if (value.size() <= kMaxInlineSize) {
-        WritePieces(value, kCRLF);
-      } else {
-        WriteRef(value);
-        WritePieces(kCRLF);
-      }
-    } else {
+    if (!cmd_flags.return_value) {
       WritePieces("HD ", flags, kCRLF);
+      return;
     }
+    WritePieces("VA ", size, flags, kCRLF);
   } else {
-    DCHECK_LE(key.size(), kMaxBufferSize);  // Memcached key bounds to 250 by hard protocol
-    WritePieces("VALUE ", key, " ", mc_flag, " ", value.size());
+    DCHECK_LE(key.size(), kMaxBufferSize);
+    WritePieces("VALUE ", key, " ", mc_flag, " ", size);
     if (cmd_flags.return_cas)
       WritePieces(" ", mc_token);
-
-    if (value.size() <= kMaxInlineSize) {
-      WritePieces(kCRLF, value, kCRLF);
-    } else {
-      WritePieces(kCRLF);
-      WriteRef(value);
-      WritePieces(kCRLF);
-    }
+    WritePieces(kCRLF);
   }
+  if constexpr (is_same_v<T, cmn::BorrowedString>) {
+    return WriteBorrowedLine(value);
+  } else if (size <= kMaxInlineSize) {
+    WritePieces(value);
+  } else {
+    WriteRef(value);
+  }
+  WritePieces(kCRLF);
 }
 
 void MCReplyBuilder::SendSimpleString(std::string_view str) {
@@ -497,13 +653,9 @@ void RedisReplyBuilder::SendBulkStringBorrowed(const cmn::BorrowedString& bs) {
   size_t total = ops->DecodedSize(bs);
 
   DVLOG(1) << "SendBulkBorrowed " << total << " enc=" << unsigned(bs.encoding());
+  FlushIfBorrowWouldExceedLimit(bs);
   WritePieces(kLengthPrefix, total, kCRLF);
-  if (bs.IsEncoded()) {
-    WriteDecodedAscii(bs);
-  } else {
-    WriteRef(bs.view());
-  }
-  WritePieces(kCRLF);
+  WriteBorrowedLine(bs);
 }
 
 void RedisReplyBuilder::SendBulkStringBorrowed(cmn::BorrowedString&& bs) {
