@@ -4,6 +4,8 @@
 
 #include "src/core/json/path.h"
 
+#include <absl/algorithm/container.h>
+#include <absl/container/flat_hash_set.h>
 #include <absl/strings/str_cat.h>
 #include <absl/types/span.h>
 
@@ -29,6 +31,101 @@ class JsonPathDriver : public json::Driver {
     this->msg = absl::StrCat("Error: ", msg);
   }
 };
+
+bool IsContainer(const JsonType& val) {
+  return val.is_object() || val.is_array();
+}
+
+// Returns a check for the matches that can hold other ones: containers above the deepest match.
+auto MayHoldOthers(const PathMatches& matches) {
+  uint32_t deepest = 0;
+  for (const PathMatch& match : matches)
+    deepest = max(deepest, match.level);
+
+  return [deepest](const PathMatch& match) {
+    return match.level < deepest && IsContainer(*match.val);
+  };
+}
+
+using ValueSet = absl::flat_hash_set<const JsonType*>;
+
+ValueSet GetValues(const PathMatches& matches) {
+  ValueSet vals;
+  vals.reserve(matches.size());
+  for (const PathMatch& match : matches)
+    vals.insert(match.val);
+  return vals;
+}
+
+// An index in an array or a key in an object.
+using Step = variant<size_t, JsonType::key_type>;
+
+// A value nested in another one.
+struct NestedValue {
+  const JsonType* val;
+  const JsonType* holder;  // the container that holds it
+  size_t pos;              // position in the holder
+  uint32_t level;          // nesting depth, the outer value is at 0
+
+  Step GetStep() const {
+    return holder->is_object() ? Step{holder->object_range().begin()[pos].key()} : Step{pos};
+  }
+};
+
+// Calls `cb` for every value nested in `json`, a container after its content.
+void VisitNested(const JsonType& json, absl::FunctionRef<void(const NestedValue&)> cb) {
+  // The values on the way to the current one, each with the position of the next value in it.
+  absl::InlinedVector<pair<const JsonType*, size_t>, 8> way{{&json, 0}};
+
+  while (true) {
+    auto [val, next] = way.back();
+    if (next < val->size()) {
+      way.emplace_back(&val->at(next), 0);
+      continue;
+    }
+
+    way.pop_back();
+    if (way.empty())
+      return;
+
+    auto& [holder, pos] = way.back();
+    cb({val, holder, pos++, uint32_t(way.size())});
+  }
+}
+
+// The place of a nested value. The address is lost once the outer value changes.
+struct NestedPlace {
+  Step step;
+  uint32_t level;
+  bool is_match;  // otherwise it is a container that leads to a match
+};
+
+using NestedPlaces = absl::InlinedVector<NestedPlace, 4>;
+
+// Takes the values nested in `json` out of `matched`. Returns the way to each of them, a container
+// before its content.
+NestedPlaces TakeNested(const JsonType& json, ValueSet* matched) {
+  NestedPlaces places;
+  VisitNested(json, [&](const NestedValue& nested) {
+    bool is_match = matched->erase(nested.val);
+
+    // The last place is deeper only if it is inside this value.
+    if (is_match || (!places.empty() && places.back().level > nested.level))
+      places.push_back({nested.GetStep(), nested.level, is_match});
+  });
+
+  absl::c_reverse(places);
+  return places;
+}
+
+// Returns null if there is no such value.
+JsonType* FindValue(const Step& step, JsonType* holder) {
+  if (auto* key = get_if<JsonType::key_type>(&step))
+    return holder->contains(*key) ? &holder->at(*key) : nullptr;
+
+  size_t index = get<size_t>(step);
+  return holder->is_array() && index < holder->size() ? &holder->at(index) : nullptr;
+}
 
 }  // namespace
 
@@ -139,14 +236,70 @@ nonstd::expected<json::Path, string> ParsePath(string_view path) {
   return driver.TakePath();
 }
 
-unsigned MutatePath(const Path& path, MutateCallback callback, JsonType* json) {
-  if (path.empty()) {
-    callback(nullopt, json);
-    return 1;
+PathMatches FindMatches(const Path& path, JsonType* json) {
+  if (path.empty())
+    return {{json, 0, 0}};
+
+  return Dfs::FindMatches(path, json);
+}
+
+void MutateInnerFirst(PathMatches* matches, absl::FunctionRef<void(const PathMatch&)> change) {
+  if (absl::c_any_of(*matches, MayHoldOthers(*matches))) {
+    // A repeated match stays on its level, so its changes keep the document order.
+    absl::c_sort(*matches, [](const PathMatch& l, const PathMatch& r) {
+      return l.level != r.level ? l.level > r.level : l.pos < r.pos;
+    });
   }
 
-  Dfs dfs = Dfs::Mutate(path, callback, json);
-  return dfs.matches();
+  for (const PathMatch& match : *matches)
+    change(match);
+}
+
+void MutateOuterFirst(PathMatches* matches, absl::FunctionRef<void(JsonType*)> change) {
+  auto may_hold_others = MayHoldOthers(*matches);
+  if (absl::c_none_of(*matches, may_hold_others)) {
+    for (const PathMatch& match : *matches)
+      change(match.val);
+    return;
+  }
+
+  absl::c_sort(*matches, [](const PathMatch& l, const PathMatch& r) { return l.level < r.level; });
+  ValueSet unchanged = GetValues(*matches);
+
+  for (const PathMatch& match : *matches) {
+    // Skip a value that is matched once more or was changed after the one that holds it.
+    if (!unchanged.erase(match.val))
+      continue;
+
+    NestedPlaces places;
+    if (may_hold_others(match))
+      places = TakeNested(*match.val, &unchanged);
+
+    change(match.val);
+
+    // The current values on the way to the place, null if they are gone.
+    absl::InlinedVector<JsonType*, 8> way{match.val};
+    for (const NestedPlace& place : places) {
+      way.resize(place.level);
+      way.push_back(way.back() ? FindValue(place.step, way.back()) : nullptr);
+      if (place.is_match && way.back())
+        change(way.back());
+    }
+  }
+}
+
+void DropNested(PathMatches* matches) {
+  auto may_hold_others = MayHoldOthers(*matches);
+  if (absl::c_none_of(*matches, may_hold_others))
+    return;
+
+  ValueSet outer = GetValues(*matches);
+  for (const PathMatch& match : *matches) {
+    if (may_hold_others(match) && outer.contains(match.val))
+      VisitNested(*match.val, [&](const NestedValue& nested) { outer.erase(nested.val); });
+  }
+
+  absl::erase_if(*matches, [&](const PathMatch& match) { return !outer.contains(match.val); });
 }
 
 unsigned DeletePath(const Path& path, JsonType* json) {
