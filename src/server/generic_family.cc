@@ -301,6 +301,11 @@ OpResult<DbSlice::ItAndUpdater> RdbRestoreValue::Add(string_view key, string_vie
         }
         return OpStatus::SKIPPED;
       }
+
+      // An empty value is not stored, same as a fully expired one.
+      if (ec.value() == rdb::errc::empty_key)
+        return OpStatus::SKIPPED;
+
       // we failed - report and exit
       LOG(WARNING) << "error while trying to read data: " << ec;
       return OpStatus::INVALID_VALUE;
