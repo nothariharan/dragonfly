@@ -2356,6 +2356,63 @@ static bool CanRunSingleShardMulti(bool one_shard, Transaction::MultiMode multi_
   return one_shard && multi_mode == Transaction::LOCK_AHEAD;
 }
 
+bool Service::TryEvalDelex(const EvalArgs& args, CommandContext* cmd_cntx) {
+  // This script returns 0 on a GET mismatch and otherwise deletes the key and returns 1.
+  constexpr string_view kUnlockSha = "b65bebd12bc1a39c8be8c6403d3b774c2e8d5fdb";
+  if (args.sha != kUnlockSha || args.num_keys != 1 || args.keys_args.size() != 2)
+    return false;
+
+  auto* cntx = cmd_cntx->server_conn_cntx();
+  if (cntx->conn_state.exec_info.IsRunning() || cntx->conn_state.tracking_info_.IsTrackingOn())
+    return false;
+
+  string_view tail[] = {args.keys_args[0], "IFEQ", args.keys_args[1]};
+  ParsedArgs delex_args{facade::ArgSlice{tail}};
+  ParsedArgs key{facade::ArgSlice{tail, 1}};
+
+  // Fall back to Lua if any command is unavailable. In particular, the script only needs
+  // DEL permission on a match, so a speculative check must not log an ACL denial.
+  auto allowed = [&](const CommandId* cid, const ParsedArgs& argv) {
+    if (!cid || cid->IsAlias() || cid->IsRestricted())
+      return false;
+    if (!cntx->skip_acl_validation) {
+      acl::AclRulesView rules{cntx->acl_commands, cntx->keys, cntx->pub_sub, cntx->acl_db_idx};
+      if (acl::CheckCommand(rules, cntx->db_index(), *cid, argv))
+        return false;
+    }
+    return !VerifyCommandState(*cid, argv, *cntx);
+  };
+  auto* delex = registry_.Find("DELEX");
+  if (!allowed(registry_.Find("GET"), key) || !allowed(registry_.Find("DEL"), key) ||
+      !allowed(delex, delex_args))
+    return false;
+
+  // EVAL's transaction hasn't been scheduled. Give DELEX its own single-hop transaction
+  // so journaling uses the native command and arguments.
+  auto* rb = static_cast<RedisReplyBuilder*>(cmd_cntx->rb());
+  CapturingReplyBuilder reply{ReplyMode::FULL, rb->GetRespVersion()};
+  CommandContext inner{&reply, cntx};
+  inner.SetTailArgs(delex_args);
+  auto* outer = std::exchange(cntx->transaction, nullptr);
+  absl::Cleanup restore = [&] { cntx->transaction = outer; };
+  auto [tx, status] = PrepareTransaction(delex, delex_args, &inner);
+  if (status != OpStatus::OK)
+    return false;
+
+  if (InvokeCmd(delex_args, &inner) != DispatchResult::OK) {
+    cmd_cntx->SendError("Internal Error");
+    return true;
+  }
+  auto payload = reply.Take();
+  if (auto err = CapturingReplyBuilder::TryExtractError(payload)) {
+    cmd_cntx->SendError(StrCat("Error running script (call to ", args.sha, "): ", err->first),
+                        facade::kScriptErrType);
+  } else {
+    CapturingReplyBuilder::Apply(std::move(payload), rb);
+  }
+  return true;
+}
+
 void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, bool read_only,
                            CommandContext* cmd_cntx) {
   const static size_t kShaSize = 40;
@@ -2371,6 +2428,9 @@ void Service::EvalInternal(const EvalArgs& eval_args, Interpreter* interpreter, 
   if (!params) {
     return cmd_cntx->SendError(facade::kScriptNotFound);
   }
+
+  if (!read_only && TryEvalDelex(eval_args, cmd_cntx))
+    return;
 
   if (!LoadScript(eval_args.sha, server_family_.script_mgr(), interpreter)) {
     return cmd_cntx->SendError(facade::kScriptNotFound);
