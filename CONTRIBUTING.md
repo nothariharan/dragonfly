@@ -50,7 +50,17 @@ git config --global user.signingkey KEY_ID
 git config --global commit.gpgsign true
 ```
 
-All commits must be signed (this is enforced by the pre-commit hooks). When you commit, you'll be prompted for your GPG passphrase if it's not cached.
+Then [add the public key to your GitHub account](https://docs.github.com/en/authentication/managing-commit-signature-verification/adding-a-gpg-key-to-your-github-account), otherwise GitHub cannot verify your signature:
+
+```sh
+gpg --armor --export KEY_ID
+```
+
+If you already push with an SSH key, you can [sign with that key](https://docs.github.com/en/authentication/managing-commit-signature-verification/about-commit-signature-verification#ssh-commit-signature-verification) instead of GPG.
+
+All commits must be signed. The `signed-commits` check on your pull request fails if GitHub does not show every commit as "Verified". When you commit, you'll be prompted for your GPG passphrase if it's not cached.
+
+Signing (`git commit -S`) is not the same as the [signoff](#signoff-commits) (`git commit -s`); we require both.
 
 Once you have done these things, we look forward to adding your contributions and improvements to the Dragonfly DB project.
 
