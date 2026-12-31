@@ -1,0 +1,78 @@
+# Fails a pull request whose commits GitHub does not show as "Verified".
+#
+# It uses pull_request_target so that it also runs, without a maintainer's approval, for first-time
+# contributors. Such runs use the workflow file from the default branch and a token of the base
+# repository, so this workflow must NEVER check out or execute anything from the pull request.
+# It only reads commit metadata through the API.
+name: commit-signatures
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  pull-requests: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # Do not rename this job name without updating any matching required status check in repository settings.
+  signed-commits:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify that all commits are signed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          DOCS: https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md#signing-commits-with-gpg
+        run: |
+          set -euo pipefail
+
+          # Print only SHAs and reason codes: commit messages and author names are untrusted input.
+          commits=$(gh api --paginate "repos/$REPO/pulls/$PR/commits?per_page=100" \
+            --jq '.[] | [.sha, .commit.verification.verified, .commit.verification.reason] | @tsv')
+          total=$(wc -l <<< "$commits")
+
+          # The API lists at most 250 commits, so anything past that would go unchecked.
+          if (( total >= 250 )); then
+            echo "::error title=Too many commits::Please squash this pull request, it has 250 commits or more."
+            exit 1
+          fi
+
+          bad=$(awk -F'\t' '$2 != "true"' <<< "$commits")
+          if [[ -z "$bad" ]]; then
+            echo "All $total commit(s) are signed and verified."
+            exit 0
+          fi
+
+          count=$(wc -l <<< "$bad")
+          {
+            echo "## $count of $total commit(s) are not signed and verified"
+            echo
+            echo "| Commit | Reason |"
+            echo "| --- | --- |"
+            awk -F'\t' '{ printf "| %s | `%s` |\n", $1, $3 }' <<< "$bad"
+            echo
+            echo "**\`unsigned\`**: [set up commit signing]($DOCS), then re-sign your commits and push:"
+            echo
+            echo '```sh'
+            echo "git fetch https://github.com/$REPO $BASE_REF"
+            echo "git rebase --force-rebase -S FETCH_HEAD"
+            echo "git push --force-with-lease"
+            echo '```'
+            echo
+            echo "**Any other reason**: the commit is signed, but GitHub cannot verify it. Usually the key"
+            echo "is missing from https://github.com/settings/keys (add it as a *signing* key), or the"
+            echo "commit email is not a verified email of your account. Fix that, then run the commands above."
+            echo
+            echo "\`git commit -s\` only adds a Signed-off-by line. Signing is \`git commit -S\`."
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+          echo "::error title=Unsigned commits::$count of $total commit(s) are not signed and verified. How to fix: $DOCS"
+          exit 1
